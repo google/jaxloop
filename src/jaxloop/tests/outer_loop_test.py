@@ -19,7 +19,6 @@ from typing import Any, Callable, Optional, Tuple
 from unittest import mock
 
 from absl.testing import absltest
-from absl.testing import parameterized
 from etils import epath
 import flax.linen as nn
 import jax
@@ -66,20 +65,7 @@ class HostMetricsCheckpointAction(actions.ContinuousCheckpointAction):
     return super().save(step, state, metrics, force=force)
 
 
-class RaiseAtStepAction(actions.Action):
-  """Raises `error` at step `at_step`."""
-
-  def __init__(self, at_step: int, error: Exception):
-    super().__init__()
-    self._step = at_step
-    self._error = error
-
-  def __call__(self, state, outputs, **kwargs):
-    if int(state.step) == self._step:
-      raise self._error
-
-
-class OuterLoopContinuousCheckpointTest(parameterized.TestCase):
+class OuterLoopContinuousCheckpointTest(absltest.TestCase):
 
   def setUp(self):
     super().setUp()
@@ -317,110 +303,6 @@ class OuterLoopContinuousCheckpointTest(parameterized.TestCase):
           train_loop_steps=2,
       )
     close.assert_called_once()
-
-  def _loop_that_fails_at_step_2(
-      self,
-      error: Exception,
-      save_decision_policy: Optional[
-          ocp.checkpoint_managers.SaveDecisionPolicy
-      ] = None,
-  ):
-    root = epath.Path(self.create_tempdir().full_path)
-    step_mngr = ocp.CheckpointManager(
-        root / 'step_ckpt',
-        options=ocp.CheckpointManagerOptions(
-            save_decision_policy=save_decision_policy
-            or ocp.checkpoint_managers.FixedIntervalPolicy(5)
-        ),
-    )
-    loop_mngr = ocp.CheckpointManager(root / 'loop_ckpt')
-
-    s = CountingStep(
-        jax.random.PRNGKey(0),
-        Model(),
-        optimizer=optax.sgd(1e-3),
-        train=True,
-        end_actions=[
-            actions.ContinuousCheckpointAction(step_mngr),
-            RaiseAtStepAction(2, error),
-        ],
-    )
-    loop = outer_loop.OuterLoop(
-        train_loop=train_loop.TrainLoop(
-            s, end_actions=[actions.CheckpointAction(loop_mngr, interval=1)]
-        )
-    )
-    mocks = {
-        name: self.enter_context(
-            mock.patch.object(mngr, method, wraps=getattr(mngr, method))
-        )
-        for name, mngr, method in [
-            ('step_close', step_mngr, 'close'),
-            ('step_save', step_mngr, 'save'),
-            ('loop_close', loop_mngr, 'close'),
-        ]
-    }
-    return loop, s.initialize_model(self.spec), mocks, root / 'step_ckpt'
-
-  @parameterized.named_parameters(
-      ('runtime_error', RuntimeError('step failed')),
-      ('stop_training_error', actions.StopTrainingError('early stop')),
-  )
-  def test_closes_managers_without_save_when_training_fails(self, error):
-    loop, state, mocks, _ = self._loop_that_fails_at_step_2(error)
-
-    with self.assertRaises(type(error)) as raised:
-      loop(
-          state,
-          train_dataset=itertools.repeat(self.batch),
-          train_total_steps=7,
-          train_loop_steps=3,
-      )
-
-    self.assertIs(raised.exception, error)
-    mocks['step_close'].assert_called_once()
-    mocks['loop_close'].assert_called_once()
-    # No step reached the policy interval, and no final save ran.
-    mocks['step_save'].assert_not_called()
-
-  def test_close_failure_does_not_hide_training_error(self):
-    error = RuntimeError('step failed')
-    loop, state, mocks, _ = self._loop_that_fails_at_step_2(error)
-    mocks['step_close'].side_effect = RuntimeError('close failed')
-
-    with self.assertRaises(RuntimeError) as raised:
-      loop(
-          state,
-          train_dataset=itertools.repeat(self.batch),
-          train_total_steps=7,
-          train_loop_steps=3,
-      )
-
-    self.assertIs(raised.exception, error)
-    mocks['step_close'].assert_called_once()
-    mocks['loop_close'].assert_called_once()
-
-  def test_commits_started_save_when_training_fails(self):
-    error = RuntimeError('step failed')
-    loop, state, mocks, step_dir = self._loop_that_fails_at_step_2(
-        error,
-        save_decision_policy=ocp.checkpoint_managers.SpecificStepsPolicy(
-            steps=[1]
-        ),
-    )
-
-    with self.assertRaisesRegex(RuntimeError, 'step failed'):
-      loop(
-          state,
-          train_dataset=itertools.repeat(self.batch),
-          train_total_steps=7,
-          train_loop_steps=3,
-      )
-
-    mocks['step_save'].assert_called_once()
-    # Step 1 was saved before the failure. Step 2 got no final save.
-    with ocp.CheckpointManager(step_dir) as mngr:
-      self.assertEqual(mngr.all_steps(), [1])
 
 
 if __name__ == '__main__':

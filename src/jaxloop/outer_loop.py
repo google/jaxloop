@@ -230,25 +230,6 @@ class OuterLoop:
             ' `ContinuousCheckpointAction`.'
         )
 
-  def _close_checkpoint_managers_on_error(self) -> None:
-    """Closes the train checkpoint managers after training fails.
-
-    Closing waits for saves already in flight but starts no new save. A
-    failure to close is logged, so the training error is the one raised.
-    """
-    if self._train_loop is None:
-      return
-    checkpoint_actions = self._continuous_checkpoint_actions() + [
-        action
-        for action in self._train_loop.end_actions or []
-        if isinstance(action, actions.CheckpointAction)
-    ]
-    for action in checkpoint_actions:
-      try:
-        action.ckpt_manager.close()
-      except Exception:  # pylint: disable=broad-exception-caught
-        logging.exception('Failed to close checkpoint manager.')
-
   def _run_precheck(
       self,
       train_dataset: Optional[Iterator[Any]] = None,
@@ -454,54 +435,44 @@ class OuterLoop:
 
     outputs = None
     stop_loop = False
-    finished = False
-    try:
-      while step < train_total_steps and not stop_loop:  # pyrefly: ignore[unsupported-operation]
-        num_steps = min(num_steps, train_total_steps - step)  # pyrefly: ignore[bad-specialization, unsupported-operation]
-        state, new_outputs = self._train_loop(state, train_dataset, num_steps)  # pyrefly: ignore[bad-argument-type]
-        num_steps = train_loop_steps
-        if step == int(state.step):
-          logging.warning(
-              'Breaking out of the training loop because step did not advance.'
-              ' This is likely because the training dataset is exhausted'
-              ' before reaching the desired number of steps.'
+    while step < train_total_steps and not stop_loop:  # pyrefly: ignore[unsupported-operation]
+      num_steps = min(num_steps, train_total_steps - step)  # pyrefly: ignore[bad-specialization, unsupported-operation]
+      state, new_outputs = self._train_loop(state, train_dataset, num_steps)  # pyrefly: ignore[bad-argument-type]
+      num_steps = train_loop_steps
+      if step == int(state.step):
+        logging.warning(
+            'Breaking out of the training loop because step did not advance. '
+            'This is likely because the training dataset is exhausted before '
+            'reaching the desired number of steps.'
+        )
+        break
+      step = int(state.step)
+      outputs = new_outputs
+      stop_loop = self._get_stop_loop(outputs)
+
+      if self._eval_loops is not None and eval_specs is not None:
+        for eval_loop, spec in zip(self._eval_loops, eval_specs):
+          if (
+              spec.eval_loop_interval is not None
+              and self._train_loop.loop_count % spec.eval_loop_interval != 0
+          ):
+            continue
+          elif spec.should_eval_fn is not None and not spec.should_eval_fn(
+              EvalContext(
+                  is_continuous_eval=False,
+                  step_num=min(  # pyrefly: ignore[bad-argument-type, bad-specialization]
+                      self._train_loop.loop_count * train_loop_steps,  # pyrefly: ignore[unsupported-operation]
+                      train_total_steps,
+                  ),
+                  loop_count=self._train_loop.loop_count,
+              )
+          ):
+            continue
+
+          state, eval_outputs = eval_loop(
+              state, spec.dataset_iterator or iter(spec.dataset), spec.num_steps
           )
-          break
-        step = int(state.step)
-        outputs = new_outputs
-        stop_loop = self._get_stop_loop(outputs)
-
-        if self._eval_loops is not None and eval_specs is not None:
-          for eval_loop, spec in zip(self._eval_loops, eval_specs):
-            if (
-                spec.eval_loop_interval is not None
-                and self._train_loop.loop_count % spec.eval_loop_interval != 0
-            ):
-              continue
-            elif spec.should_eval_fn is not None and not spec.should_eval_fn(
-                EvalContext(
-                    is_continuous_eval=False,
-                    step_num=min(  # pyrefly: ignore[bad-argument-type, bad-specialization]
-                        self._train_loop.loop_count * train_loop_steps,  # pyrefly: ignore[unsupported-operation]
-                        train_total_steps,
-                    ),
-                    loop_count=self._train_loop.loop_count,
-                )
-            ):
-              continue
-
-            state, eval_outputs = eval_loop(
-                state,
-                spec.dataset_iterator or iter(spec.dataset),
-                spec.num_steps,
-            )
-            stop_loop = stop_loop or self._get_stop_loop(eval_outputs)
-      finished = True
-    finally:
-      # On an exception (e.g. `StopTrainingError`), close the managers without
-      # a final save. The exception still propagates.
-      if not finished:
-        self._close_checkpoint_managers_on_error()
+          stop_loop = stop_loop or self._get_stop_loop(eval_outputs)
 
     # Save the last step for `ContinuousCheckpointAction`s in the step end
     # actions, then close their managers. `finalize()` stores the last step's
